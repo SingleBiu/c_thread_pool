@@ -1,20 +1,14 @@
 /*
- * @Author: SingleBiu
- * @Date: 2023-03-04 19:21:12
- * @LastEditors: SingleBiu
- * @LastEditTime: 2023-03-05 11:15:02
- * @Description: 线程池代码
+ * @Description: 线程池代码（修复版）
  */
 #include <stdio.h>
 #include <stdlib.h>
-#include "../inc/pool.h"
+#include "pool.h"
 
 #define MAX_THREAD 8 // 线程池最大线程数
 
 /**
  * @description: 线程函数
- * @param {void} *arg   线程函数参数
- * @return {*}
  */
 void *func(void *arg)
 {
@@ -26,23 +20,24 @@ void *func(void *arg)
 
         pthread_mutex_lock(&pool->mutex);
 
-        while (pool->task_len == 0 && pool->shutdown == 0) // 无任务执行 且 未关机
+        // 无任务且未关机 -> 睡眠等待
+        while (pool->task_len == 0 && pool->shutdown == 0)
         {
-            pthread_cond_wait(&pool->cond, &pool->mutex); // 线程睡眠
+            pthread_cond_wait(&pool->cond, &pool->mutex);
         }
 
-        // 要么关机 要么执行任务
-        if (pool->shutdown == 1)
+        // 关机 且 任务队列已空 -> 退出
+        if (pool->shutdown == 1 && pool->task_len == 0)
         {
             pthread_mutex_unlock(&pool->mutex);
             pthread_exit(0);
         }
 
-        // 执行任务
-        TASK *t = pool->head->next; // 取出开头的任务
-        pool->head->next = t->next; // 头结点后移
-        t->next = NULL;             // 取下任务结点
-        pool->task_len--;           // 任务数量减一
+        // 取出队首任务
+        TASK *t = pool->head->next;
+        pool->head->next = t->next;
+        t->next = NULL;
+        pool->task_len--;
 
         pthread_mutex_unlock(&pool->mutex); // 之后无需访问共享资源
 
@@ -52,54 +47,83 @@ void *func(void *arg)
         t->task(t->arg);
 
         free(t->arg);
-        free(t); // 释放申请的空间
+        free(t);
     }
 }
 
 /**
  * @description: 初始化线程池
- * @return {*}
  */
-THREAD_POOL *init_pool()
+THREAD_POOL *init_pool(void)
 {
     THREAD_POOL *pool = (THREAD_POOL *)malloc(sizeof(*pool));
     if (NULL == pool)
     {
-        perror("malloc error\n");
+        perror("malloc pool error");
         return NULL;
     }
 
-    pool->task_len = 0; // 任务队列清空
+    pool->task_len = 0;
+    pool->shutdown = 0;
+    pool->active_thread = 0;
 
-    pool->shutdown = 0; // 0 表示不关机
-
-    // 创建头结点保证任务队列不为空
-    pool->head = malloc(sizeof(TASK));
-    if (pool->head == NULL)
+    // 创建头结点，保证任务队列不为空
+    pool->head = (TASK *)malloc(sizeof(TASK));
+    if (NULL == pool->head)
     {
         free(pool);
-        perror("mallo error");
+        perror("malloc head error");
+        return NULL;
+    }
+    pool->head->next = NULL;
+    pool->head->task = NULL;
+    pool->head->arg = NULL;
+    pool->head->arg_len = 0;
+
+    // 初始化锁与条件变量
+    if (pthread_mutex_init(&pool->mutex, NULL) != 0)
+    {
+        perror("mutex init error");
+        free(pool->head);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_cond_init(&pool->cond, NULL) != 0)
+    {
+        perror("cond init error");
+        pthread_mutex_destroy(&pool->mutex);
+        free(pool->head);
+        free(pool);
         return NULL;
     }
 
-    pool->head->next = NULL; // 指向空 表示任务队列为空
+    // 线程 id 数组（注意 sizeof(pthread_t)，不是 sizeof(pthread_t *)）
+    pool->p_id = (pthread_t *)malloc(sizeof(pthread_t) * MAX_THREAD);
+    if (NULL == pool->p_id)
+    {
+        perror("malloc p_id error");
+        pthread_cond_destroy(&pool->cond);
+        pthread_mutex_destroy(&pool->mutex);
+        free(pool->head);
+        free(pool);
+        return NULL;
+    }
 
-    pthread_mutex_init(&pool->mutex, NULL); // 初始化锁
-    pthread_cond_init(&pool->cond, NULL);   // 初始化条件变量
-
-    pool->p_id = malloc(sizeof(pthread_t *) * MAX_THREAD); // 线程id集合
-
-    pool->active_thread = 0; // 已创建的线程个数
-    int i;                   // 线程创建次数
-    int j = 0;               // 线程成功创建次数
+    int i;
+    int j = 0; // 成功创建次数
 
     for (i = 0; i < MAX_THREAD; i++)
     {
-        if (pthread_create(&pool->p_id[j], NULL, func, pool) != -1)
+        if (pthread_create(&pool->p_id[j], NULL, func, pool) == 0)
         {
+            printf("success created thread[%d] pid = %lu\n",
+                   j, (unsigned long)pool->p_id[j]);
             j++;
             pool->active_thread++;
-            printf("success created thread[%d] pid = %ld\n", j, pool->p_id[j]);
+        }
+        else
+        {
+            perror("pthread_create error");
         }
     }
 
@@ -107,46 +131,56 @@ THREAD_POOL *init_pool()
 }
 
 /**
- * @description: 添加任务函数
- * @param {THREAD_POOL} *pool     线程池结构体指针
- * @param {void} *(*func)(void *) 函数指针
- * @param {void} *arg             函数参数
- * @param {int} arg_len           函数参数长度
- * @return {int} 0 正常 | -1 失败
+ * @description: 添加任务
  */
 int add_task(THREAD_POOL *pool, void *(*func)(void *), void *arg, int arg_len)
 {
-    if (NULL == pool)
+    if (NULL == pool || NULL == func)
     {
         return -1;
     }
 
-    TASK *new = malloc(sizeof(TASK));
-
-    if (NULL == new)
+    TASK *new_node = (TASK *)malloc(sizeof(TASK));
+    if (NULL == new_node)
     {
-        perror("malloc error\n");
+        perror("malloc task error");
         return -1;
     }
 
-    new->task = func;               // 添加任务函数
-    new->arg = malloc(arg_len);     // 分配参数空间
-    memcpy(new->arg, arg, arg_len); // 复制参数到申请的空间
-    new->next = NULL;
+    new_node->task = func;
 
-    pthread_mutex_lock(&pool->mutex); // 保护任务队列
+    if (arg_len > 0 && arg != NULL)
+    {
+        new_node->arg = malloc(arg_len);
+        if (NULL == new_node->arg)
+        {
+            perror("malloc arg error");
+            free(new_node);
+            return -1;
+        }
+        memcpy(new_node->arg, arg, arg_len);
+        new_node->arg_len = arg_len;
+    }
+    else
+    {
+        new_node->arg = NULL;
+        new_node->arg_len = 0;
+    }
 
+    new_node->next = NULL;
+
+    pthread_mutex_lock(&pool->mutex);
+
+    // 尾插
     TASK *task = pool->head;
-
     while (NULL != task->next)
     {
         task = task->next;
     }
-    task->next = new; // 添加任务到队尾
+    task->next = new_node;
+    pool->task_len++;
 
-    pool->task_len++; // 任务数加一
-
-    pthread_cond_signal(&pool->cond); // 唤醒一个线程执行任务
+    pthread_cond_signal(&pool->cond); // 唤醒一个线程
 
     pthread_mutex_unlock(&pool->mutex);
 
@@ -154,23 +188,47 @@ int add_task(THREAD_POOL *pool, void *(*func)(void *), void *arg, int arg_len)
 }
 
 /**
- * @description: 销毁线程池
- * @param {THREAD_POOL} *pool 线程池结构体指针
- * @return {int} 0 正常 | -1 失败
+ * @description: 销毁线程池（保证剩余任务执行完毕后再回收线程）
  */
 int destory_pool(THREAD_POOL *pool)
 {
-    pool->shutdown = 1;                  // 关机位置1
-    pthread_cond_broadcast(&pool->cond); // 唤醒所有线程自杀
+    if (NULL == pool)
+    {
+        return -1;
+    }
 
+    // 加锁修改 shutdown 并广播
+    pthread_mutex_lock(&pool->mutex);
+    pool->shutdown = 1;
+    pthread_cond_broadcast(&pool->cond);
+    pthread_mutex_unlock(&pool->mutex);
+
+    // 回收所有线程
     int i;
     for (i = 0; i < pool->active_thread; i++)
     {
-        pthread_join(pool->p_id[i],NULL);   //回收线程资源
-
-        printf("joined thread[%d] pid = %ld\n",i,pool->p_id[i]);
+        pthread_join(pool->p_id[i], NULL);
+        printf("joined thread[%d] pid = %lu\n",
+               i, (unsigned long)pool->p_id[i]);
     }
 
+    // 释放队列中残留任务（正常情况下应为空，防御性释放）
+    pthread_mutex_lock(&pool->mutex);
+    TASK *t = pool->head->next;
+    while (NULL != t)
+    {
+        TASK *next = t->next;
+        free(t->arg);
+        free(t);
+        t = next;
+    }
+    pool->head->next = NULL;
+    pool->task_len = 0;
+    pthread_mutex_unlock(&pool->mutex);
+
+    // 释放资源
+    pthread_cond_destroy(&pool->cond);
+    pthread_mutex_destroy(&pool->mutex);
     free(pool->p_id);
     free(pool->head);
     free(pool);
